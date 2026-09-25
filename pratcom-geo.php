@@ -1,17 +1,15 @@
 <?php
 /**
  * Plugin Name: Pratcom GEO
- * Plugin URI:  https://pratcom.net/
- * Description: Genere automatiquement /llms.txt (et /xx/llms.txt sur les sites multilingues) au format llmstxt.org, a partir du contenu publie. Zero configuration : titre = nom du site, resume = description Yoast ou slogan, sections deduites de la structure (pages, blog, pages legales). Compatible WPML et Yoast SEO. Aucun tiret cadratin dans la sortie.
- * Version:     1.0.4
+ * Plugin URI:  https://github.com/pratcom/pratcom-geo
+ * Description: Genere automatiquement /llms.txt (et /xx/llms.txt sur les sites multilingues) au format llmstxt.org, a partir du contenu publie. Titre = nom du site, resume = description Yoast ou slogan, sections deduites de la structure (pages, blog, pages legales). Reglages optionnels dans Reglages > Pratcom GEO. Compatible WPML et Yoast SEO. Mises a jour depuis les releases GitHub publiques. Aucun tiret cadratin dans la sortie.
+ * Version:     1.1.0
  * Author:      Pratcom Media
  * Author URI:  https://pratcom.net/
  * License:     GPL-2.0-or-later
  * Text Domain: pratcom-geo
  * Requires at least: 6.4
  * Requires PHP:      7.4
- * GitHub Plugin URI: pratcom/pratcom-geo
- * Primary Branch:    main
  * Update URI:        https://github.com/pratcom/pratcom-geo
  */
 
@@ -19,7 +17,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 if ( ! defined( 'PRATCOM_GEO_VERSION' ) ) {
-	define( 'PRATCOM_GEO_VERSION', '1.0.4' );
+	define( 'PRATCOM_GEO_VERSION', '1.1.0' );
 }
 
 /* =========================================================================
@@ -418,8 +416,134 @@ function pratcom_geo_intro_summary( $lang, $front_id ) {
 	return $summary;
 }
 
+
 /* =========================================================================
- * 7. Rendu du fichier (detection automatique)
+ * 7. Reglages (option pratcom_geo_settings)
+ * ====================================================================== */
+
+function pratcom_geo_default_settings() {
+	return array(
+		'orphan_sections' => 0, // Pages dont le parent n'est pas publie : desactive par defaut.
+	);
+}
+
+function pratcom_geo_setting( $key ) {
+	$settings = get_option( 'pratcom_geo_settings', array() );
+	$settings = wp_parse_args( is_array( $settings ) ? $settings : array(), pratcom_geo_default_settings() );
+	return isset( $settings[ $key ] ) ? $settings[ $key ] : null;
+}
+
+/* =========================================================================
+ * 8. Sections des pages dont le parent n'est pas publie (option)
+ * ====================================================================== */
+
+/**
+ * Pages publiees dont la page parente existe mais n'est pas publiee
+ * (brouillon, privee, en attente, planifiee), regroupees par parent. Un parent
+ * a la corbeille est ignore : WordPress donne alors aux enfants une URL en
+ * "slug__trashed/", inutilisable a proposer aux IA.
+ * Chaque enfant retenu entraine aussi ses propres enfants publies (un niveau).
+ * A appeler dans la langue par defaut.
+ *
+ * @return array Liste de array( 'parent' => int, 'children' => int[] ).
+ */
+function pratcom_geo_orphan_groups( $exclude, $skip_ids ) {
+	$query = new WP_Query(
+		array(
+			'post_type'           => 'page',
+			'post_status'         => 'publish',
+			'post_parent__not_in' => array( 0 ),
+			'posts_per_page'      => -1,
+			'orderby'             => array(
+				'menu_order' => 'ASC',
+				'title'      => 'ASC',
+			),
+			'no_found_rows'       => true,
+			'suppress_filters'    => false,
+		)
+	);
+
+	$by_parent = array();
+	foreach ( $query->posts as $page ) {
+		$id  = (int) $page->ID;
+		$pid = (int) $page->post_parent;
+		if ( in_array( $id, $skip_ids, true ) || in_array( $id, $exclude, true ) || in_array( $pid, $exclude, true ) ) {
+			continue;
+		}
+		if ( pratcom_geo_is_noindex( $id ) ) {
+			continue;
+		}
+		$parent = get_post( $pid );
+		if ( ! $parent instanceof WP_Post || in_array( $parent->post_status, array( 'publish', 'trash', 'auto-draft', 'inherit' ), true ) ) {
+			continue;
+		}
+		$by_parent[ $pid ][] = $id;
+	}
+	if ( empty( $by_parent ) ) {
+		return array();
+	}
+
+	// Ordre des sections : ordre du menu puis titre du parent.
+	$parents = array_keys( $by_parent );
+	usort(
+		$parents,
+		static function ( $a, $b ) {
+			$pa = get_post( $a );
+			$pb = get_post( $b );
+			if ( (int) $pa->menu_order !== (int) $pb->menu_order ) {
+				return (int) $pa->menu_order - (int) $pb->menu_order;
+			}
+			return strcasecmp( (string) $pa->post_title, (string) $pb->post_title );
+		}
+	);
+
+	$groups = array();
+	foreach ( $parents as $pid ) {
+		$ids = array();
+		foreach ( $by_parent[ $pid ] as $kid ) {
+			$ids[] = $kid;
+			// Un seul niveau de recursion : les enfants publies de l'enfant.
+			foreach ( pratcom_geo_children( $kid ) as $grand ) {
+				$gid = (int) $grand->ID;
+				if ( pratcom_geo_is_noindex( $gid ) || in_array( $gid, $exclude, true ) || in_array( $gid, $ids, true ) ) {
+					continue;
+				}
+				$ids[] = $gid;
+			}
+		}
+		$groups[] = array(
+			'parent'   => $pid,
+			'children' => $ids,
+		);
+	}
+	return $groups;
+}
+
+/**
+ * Titre de section pour un parent non publie : titre de sa traduction dans la
+ * langue cible, sinon titre dans la langue par defaut, sinon slug capitalise.
+ * Chaine vide si rien de tout ca : les enfants vont alors dans la section Pages.
+ * On lit post_title directement pour eviter le prefixe "Prive :" de get_the_title.
+ */
+function pratcom_geo_orphan_heading( $parent_id, $lang ) {
+	$title = '';
+	$tid   = pratcom_geo_oid( $parent_id, 'page', $lang );
+	if ( $tid && $tid !== (int) $parent_id ) {
+		$tp    = get_post( $tid );
+		$title = $tp ? (string) $tp->post_title : '';
+	}
+	$parent = get_post( $parent_id );
+	if ( '' === trim( $title ) && $parent ) {
+		$title = (string) $parent->post_title;
+	}
+	if ( '' === trim( $title ) && $parent && '' !== $parent->post_name ) {
+		$title = ucfirst( str_replace( '-', ' ', urldecode( (string) $parent->post_name ) ) );
+	}
+	return trim( $title );
+}
+
+/* =========================================================================
+ * 9. Rendu du fichier (detection automatique)
  * ====================================================================== */
 
 function pratcom_geo_render( $lang ) {
@@ -466,6 +590,13 @@ function pratcom_geo_render( $lang ) {
 		} else {
 			$leaf_pages[] = $id;
 		}
+	}
+
+	// Option : pages publiees dont le parent n'est pas publie (ex. guides sous
+	// une page hub encore en brouillon). Desactivee par defaut.
+	$orphans = array();
+	if ( pratcom_geo_setting( 'orphan_sections' ) ) {
+		$orphans = pratcom_geo_orphan_groups( $exclude, array_filter( array( $front_id, $posts_id ) ) );
 	}
 
 	$cat_ids = array();
@@ -519,6 +650,9 @@ function pratcom_geo_render( $lang ) {
 		$parts[] = pratcom_geo_clean( $intro['body'] );
 	}
 
+	// Chaque section : array( 'id' => ..., 'heading' => ..., 'lines' => array() ).
+	$sections = array();
+
 	// Sections deduites des pages parentes (ex. Services, Pratcom Connect).
 	foreach ( $hier as $section ) {
 		$top_t = pratcom_geo_oid( $section['top'], 'page', $lang );
@@ -530,7 +664,31 @@ function pratcom_geo_render( $lang ) {
 		foreach ( $section['children'] as $kid ) {
 			$lines[] = pratcom_geo_entry( $kid, 'page', $lang, $sep );
 		}
-		$parts[] = pratcom_geo_section( get_the_title( $top_t ), $lines );
+		$sections[] = array(
+			'id'      => 'parent-' . $section['top'],
+			'heading' => get_the_title( $top_t ),
+			'lines'   => $lines,
+		);
+	}
+
+	// Sections des parents non publies (option) : pas de ligne pour le parent.
+	// Parent sans titre ni slug : ses enfants rejoignent la section Pages.
+	$orphan_leaves = array();
+	foreach ( $orphans as $group ) {
+		$heading = pratcom_geo_orphan_heading( $group['parent'], $lang );
+		if ( '' === $heading ) {
+			$orphan_leaves = array_merge( $orphan_leaves, $group['children'] );
+			continue;
+		}
+		$lines = array();
+		foreach ( $group['children'] as $kid ) {
+			$lines[] = pratcom_geo_entry( $kid, 'page', $lang, $sep );
+		}
+		$sections[] = array(
+			'id'      => 'unpublished-parent-' . $group['parent'],
+			'heading' => $heading,
+			'lines'   => $lines,
+		);
 	}
 
 	// Articles : index + categories + articles recents.
@@ -551,19 +709,27 @@ function pratcom_geo_render( $lang ) {
 			$articles_heading = get_the_title( $posts_t );
 		}
 	}
-	$parts[] = pratcom_geo_section( $articles_heading, $lines );
+	$sections[] = array(
+		'id'      => 'articles',
+		'heading' => $articles_heading,
+		'lines'   => $lines,
+	);
 
 	// Pages (feuilles de premier niveau : a propos, contact, etc.).
 	$lines = array();
-	foreach ( $leaf_pages as $id ) {
+	foreach ( array_merge( $leaf_pages, $orphan_leaves ) as $id ) {
 		$lines[] = pratcom_geo_entry( $id, 'page', $lang, $sep );
 	}
-	$parts[] = pratcom_geo_section( pratcom_geo_label( 'pages', $lang ), $lines );
+	$sections[] = array(
+		'id'      => 'pages',
+		'heading' => pratcom_geo_label( 'pages', $lang ),
+		'lines'   => $lines,
+	);
 
 	// Sections croisees vers les autres langues.
 	foreach ( pratcom_geo_other_langs( $lang ) as $other ) {
-		$suffix    = ' (' . strtoupper( $other ) . ')';
-		$landing   = array();
+		$suffix  = ' (' . strtoupper( $other ) . ')';
+		$landing = array();
 		if ( $front_id ) {
 			$landing[] = $front_id;
 		}
@@ -584,7 +750,11 @@ function pratcom_geo_render( $lang ) {
 			$lines[] = pratcom_geo_entry( $id, 'page', $other, $sep, $suffix );
 		}
 		do_action( 'wpml_switch_language', $lang );
-		$parts[] = pratcom_geo_section( pratcom_geo_lang_name( $other ), $lines );
+		$sections[] = array(
+			'id'      => 'lang-' . $other,
+			'heading' => pratcom_geo_lang_name( $other ),
+			'lines'   => $lines,
+		);
 	}
 
 	// Optional : pages legales et utilitaires.
@@ -592,7 +762,26 @@ function pratcom_geo_render( $lang ) {
 	foreach ( $leaf_legal as $id ) {
 		$lines[] = pratcom_geo_entry( $id, 'page', $lang, $sep );
 	}
-	$parts[] = pratcom_geo_section( pratcom_geo_label( 'optional', $lang ), $lines );
+	$sections[] = array(
+		'id'      => 'optional',
+		'heading' => pratcom_geo_label( 'optional', $lang ),
+		'lines'   => $lines,
+	);
+
+	/**
+	 * Permet a un site d'ajouter, retirer ou reordonner des sections sans
+	 * toucher au plugin. Chaque section : array( 'heading' => 'Guides',
+	 * 'lines' => array( '- [Titre](URL) : description', ... ) ). La cle 'id'
+	 * est informative. Une section sans ligne n'est pas rendue.
+	 */
+	$sections = apply_filters( 'pratcom_geo_sections', $sections, $lang );
+
+	foreach ( (array) $sections as $section ) {
+		if ( ! is_array( $section ) || ! isset( $section['heading'] ) ) {
+			continue;
+		}
+		$parts[] = pratcom_geo_section( $section['heading'], isset( $section['lines'] ) ? (array) $section['lines'] : array() );
+	}
 
 	do_action( 'wpml_switch_language', $origin );
 
@@ -607,78 +796,114 @@ function pratcom_geo_render( $lang ) {
 }
 
 /* =========================================================================
- * 8. Auto-update depuis GitHub (depot public, sans plugin externe)
- *    Lit le header Version sur la branche, propose la mise a jour dans
- *    wp-admin, et corrige le nom du dossier extrait du zipball (-main).
+ * 10. Mises a jour depuis les releases GitHub publiques
+ *     Le plugin lit un petit manifeste public (update.json sur la branche
+ *     main du depot pratcom/pratcom-geo). Le manifeste pointe vers le zip
+ *     attache a une release GitHub. Seule une release publiee ET inscrite
+ *     dans le manifeste est proposee aux sites : un simple push sur main ne
+ *     part plus chez les clients. Aucun jeton, aucune API limitee
+ *     (raw.githubusercontent.com et github.com/releases/download).
+ *     Branche sur le hook natif update_plugins_github.com (en-tete Update URI).
  * ====================================================================== */
 
 if ( ! defined( 'PRATCOM_GEO_REPO' ) ) {
 	define( 'PRATCOM_GEO_REPO', 'pratcom/pratcom-geo' );
 }
-if ( ! defined( 'PRATCOM_GEO_BRANCH' ) ) {
-	define( 'PRATCOM_GEO_BRANCH', 'main' );
+if ( ! defined( 'PRATCOM_GEO_MANIFEST' ) ) {
+	define( 'PRATCOM_GEO_MANIFEST', 'https://raw.githubusercontent.com/' . PRATCOM_GEO_REPO . '/main/update.json' );
 }
 
 function pratcom_geo_basename() {
 	return plugin_basename( __FILE__ );
 }
 
-function pratcom_geo_remote_version() {
-	$cached = get_transient( 'pratcom_geo_remote_version' );
-	if ( false !== $cached ) {
-		return $cached;
-	}
-	$url  = 'https://raw.githubusercontent.com/' . PRATCOM_GEO_REPO . '/' . PRATCOM_GEO_BRANCH . '/pratcom-geo.php';
-	$resp = wp_remote_get( $url, array( 'timeout' => 10 ) );
-	$ver  = '';
-	if ( ! is_wp_error( $resp ) && 200 === (int) wp_remote_retrieve_response_code( $resp ) ) {
-		if ( preg_match( '/^[ \t\/*]*Version:\s*(.+)$/mi', wp_remote_retrieve_body( $resp ), $m ) ) {
-			$ver = trim( $m[1] );
+/**
+ * Manifeste distant, en cache 6 h (1 h en cas d'echec pour ne pas marteler).
+ *
+ * @param bool $force Ignorer le cache.
+ * @return array Manifeste decode, ou tableau vide.
+ */
+function pratcom_geo_manifest( $force = false ) {
+	if ( ! $force ) {
+		$cached = get_transient( 'pratcom_geo_manifest' );
+		if ( is_array( $cached ) ) {
+			return $cached;
 		}
 	}
-	set_transient( 'pratcom_geo_remote_version', $ver, 6 * HOUR_IN_SECONDS );
-	return $ver;
+	$url  = (string) apply_filters( 'pratcom_geo_manifest_url', PRATCOM_GEO_MANIFEST );
+	$resp = wp_remote_get(
+		add_query_arg( 'ts', time(), $url ),
+		array(
+			'timeout' => 10,
+			'headers' => array( 'Accept' => 'application/json' ),
+		)
+	);
+	$data = array();
+	if ( ! is_wp_error( $resp ) && 200 === (int) wp_remote_retrieve_response_code( $resp ) ) {
+		$json = json_decode( wp_remote_retrieve_body( $resp ), true );
+		if ( is_array( $json ) && ! empty( $json['version'] ) && ! empty( $json['download_url'] ) ) {
+			$data = $json;
+		}
+	}
+	set_transient( 'pratcom_geo_manifest', $data, empty( $data ) ? HOUR_IN_SECONDS : 6 * HOUR_IN_SECONDS );
+	update_option( 'pratcom_geo_last_check', time(), false );
+	return $data;
 }
 
-function pratcom_geo_check_update( $transient ) {
-	if ( empty( $transient->checked ) ) {
-		return $transient;
+function pratcom_geo_update_data( $update, $plugin_data, $plugin_file ) {
+	if ( pratcom_geo_basename() !== $plugin_file ) {
+		return $update;
 	}
-	$remote = pratcom_geo_remote_version();
-	if ( $remote && version_compare( $remote, PRATCOM_GEO_VERSION, '>' ) ) {
-		$transient->response[ pratcom_geo_basename() ] = (object) array(
-			'slug'        => 'pratcom-geo',
-			'plugin'      => pratcom_geo_basename(),
-			'new_version' => $remote,
-			'url'         => 'https://github.com/' . PRATCOM_GEO_REPO,
-			'package'     => 'https://github.com/' . PRATCOM_GEO_REPO . '/archive/refs/heads/' . PRATCOM_GEO_BRANCH . '.zip',
-		);
+	$m = pratcom_geo_manifest();
+	if ( empty( $m ) ) {
+		return $update;
 	}
-	return $transient;
+	return array(
+		'slug'         => 'pratcom-geo',
+		'version'      => (string) $m['version'],
+		'url'          => 'https://github.com/' . PRATCOM_GEO_REPO,
+		'package'      => (string) $m['download_url'],
+		'tested'       => isset( $m['tested'] ) ? (string) $m['tested'] : '',
+		'requires'     => isset( $m['requires'] ) ? (string) $m['requires'] : '',
+		'requires_php' => isset( $m['requires_php'] ) ? (string) $m['requires_php'] : '',
+	);
 }
-add_filter( 'pre_set_site_transient_update_plugins', 'pratcom_geo_check_update' );
+add_filter( 'update_plugins_github.com', 'pratcom_geo_update_data', 10, 3 );
 
 function pratcom_geo_plugin_info( $result, $action, $args ) {
 	if ( 'plugin_information' !== $action || empty( $args->slug ) || 'pratcom-geo' !== $args->slug ) {
 		return $result;
 	}
-	$remote = pratcom_geo_remote_version();
+	$m        = pratcom_geo_manifest();
+	$sections = array(
+		'description' => 'Genere automatiquement /llms.txt a partir du contenu publie. Reglages : Reglages > Pratcom GEO. Mises a jour depuis les releases de https://github.com/' . PRATCOM_GEO_REPO,
+	);
+	if ( ! empty( $m['changelog'] ) ) {
+		$sections['changelog'] = wp_kses_post( (string) $m['changelog'] );
+	}
 	return (object) array(
 		'name'          => 'Pratcom GEO',
 		'slug'          => 'pratcom-geo',
-		'version'       => $remote ? $remote : PRATCOM_GEO_VERSION,
+		'version'       => ! empty( $m['version'] ) ? (string) $m['version'] : PRATCOM_GEO_VERSION,
 		'author'        => '<a href="https://pratcom.net/">Pratcom Media</a>',
 		'homepage'      => 'https://github.com/' . PRATCOM_GEO_REPO,
-		'download_link' => 'https://github.com/' . PRATCOM_GEO_REPO . '/archive/refs/heads/' . PRATCOM_GEO_BRANCH . '.zip',
-		'sections'      => array(
-			'description' => 'Genere automatiquement /llms.txt a partir du contenu publie. Mises a jour depuis https://github.com/' . PRATCOM_GEO_REPO,
-		),
+		'download_link' => ! empty( $m['download_url'] ) ? (string) $m['download_url'] : '',
+		'requires'      => isset( $m['requires'] ) ? (string) $m['requires'] : '',
+		'tested'        => isset( $m['tested'] ) ? (string) $m['tested'] : '',
+		'requires_php'  => isset( $m['requires_php'] ) ? (string) $m['requires_php'] : '',
+		'last_updated'  => isset( $m['released'] ) ? (string) $m['released'] : '',
+		'sections'      => $sections,
 	);
 }
 add_filter( 'plugins_api', 'pratcom_geo_plugin_info', 10, 3 );
 
+/**
+ * Filet de securite : si un zip s'extrait sous un autre nom (pratcom-geo-main,
+ * pratcom-geo-1.1.0...), on le renomme en pratcom-geo pour ne pas creer un
+ * deuxieme plugin. Sans effet avec le zip de release (deja nomme pratcom-geo).
+ */
 function pratcom_geo_fix_source_dir( $source, $remote_source, $upgrader, $args = array() ) {
-	if ( false === strpos( basename( $source ), 'pratcom-geo' ) ) {
+	if ( 0 !== strpos( basename( untrailingslashit( $source ) ), 'pratcom-geo' ) || ! file_exists( trailingslashit( $source ) . 'pratcom-geo.php' ) ) {
 		return $source;
 	}
 	global $wp_filesystem;
@@ -694,6 +919,206 @@ function pratcom_geo_fix_source_dir( $source, $remote_source, $upgrader, $args =
 add_filter( 'upgrader_source_selection', 'pratcom_geo_fix_source_dir', 10, 4 );
 
 function pratcom_geo_after_update() {
-	delete_transient( 'pratcom_geo_remote_version' );
+	delete_transient( 'pratcom_geo_manifest' );
+	delete_transient( 'pratcom_geo_remote_version' ); // Cache de la 1.0.x.
 }
 add_action( 'upgrader_process_complete', 'pratcom_geo_after_update' );
+
+/* --- Mises a jour automatiques : on s'appuie sur le reglage natif de WordPress
+ *     (option auto_update_plugins, le lien "Activer les mises a jour auto" de la
+ *     liste des extensions). Active une seule fois a la premiere installation de
+ *     la 1.1.0 ; ensuite le choix fait dans la liste ou dans nos reglages est respecte. */
+
+function pratcom_geo_auto_update_enabled() {
+	$list = (array) get_site_option( 'auto_update_plugins', array() );
+	return in_array( pratcom_geo_basename(), $list, true );
+}
+
+function pratcom_geo_set_auto_update( $on ) {
+	$list = (array) get_site_option( 'auto_update_plugins', array() );
+	$base = pratcom_geo_basename();
+	$list = array_values( array_diff( $list, array( $base ) ) );
+	if ( $on ) {
+		$list[] = $base;
+	}
+	update_site_option( 'auto_update_plugins', $list );
+}
+
+function pratcom_geo_first_setup() {
+	if ( false !== get_option( 'pratcom_geo_settings', false ) ) {
+		return;
+	}
+	add_option( 'pratcom_geo_settings', pratcom_geo_default_settings() );
+	if ( (bool) apply_filters( 'pratcom_geo_default_auto_update', true ) ) {
+		pratcom_geo_set_auto_update( true );
+	}
+}
+add_action( 'admin_init', 'pratcom_geo_first_setup' );
+register_activation_hook( __FILE__, 'pratcom_geo_first_setup' );
+
+/* =========================================================================
+ * 11. Page de reglages : Reglages > Pratcom GEO
+ * ====================================================================== */
+
+function pratcom_geo_admin_menu() {
+	add_options_page( 'Pratcom GEO', 'Pratcom GEO', 'manage_options', 'pratcom-geo', 'pratcom_geo_settings_page' );
+}
+add_action( 'admin_menu', 'pratcom_geo_admin_menu' );
+
+function pratcom_geo_action_links( $links ) {
+	array_unshift( $links, '<a href="' . esc_url( admin_url( 'options-general.php?page=pratcom-geo' ) ) . '">Réglages</a>' );
+	return $links;
+}
+add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), 'pratcom_geo_action_links' );
+
+function pratcom_geo_sanitize_settings( $input ) {
+	$input = is_array( $input ) ? $input : array();
+	return array(
+		'orphan_sections' => empty( $input['orphan_sections'] ) ? 0 : 1,
+	);
+}
+
+function pratcom_geo_register_settings() {
+	register_setting(
+		'pratcom_geo',
+		'pratcom_geo_settings',
+		array(
+			'type'              => 'array',
+			'sanitize_callback' => 'pratcom_geo_sanitize_settings',
+			'default'           => pratcom_geo_default_settings(),
+		)
+	);
+}
+add_action( 'admin_init', 'pratcom_geo_register_settings' );
+
+// Tout changement de reglage regenere llms.txt.
+add_action( 'update_option_pratcom_geo_settings', 'pratcom_geo_clear_cache' );
+add_action( 'add_option_pratcom_geo_settings', 'pratcom_geo_clear_cache' );
+
+function pratcom_geo_handle_actions() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		wp_die( 'Accès refusé.' );
+	}
+	check_admin_referer( 'pratcom_geo_action' );
+	$do  = isset( $_POST['pratcom_geo_do'] ) ? sanitize_key( wp_unslash( $_POST['pratcom_geo_do'] ) ) : '';
+	$msg = '';
+	if ( 'auto_update' === $do ) {
+		pratcom_geo_set_auto_update( ! empty( $_POST['pratcom_geo_auto_update'] ) );
+		$msg = 'auto';
+	} elseif ( 'check' === $do ) {
+		pratcom_geo_manifest( true );
+		delete_site_transient( 'update_plugins' );
+		wp_update_plugins();
+		$msg = 'checked';
+	} elseif ( 'flush' === $do ) {
+		pratcom_geo_clear_cache();
+		$msg = 'flushed';
+	}
+	wp_safe_redirect( admin_url( 'options-general.php?page=pratcom-geo&pratcom_geo_msg=' . $msg ) );
+	exit;
+}
+add_action( 'admin_post_pratcom_geo_action', 'pratcom_geo_handle_actions' );
+
+function pratcom_geo_settings_page() {
+	if ( ! current_user_can( 'manage_options' ) ) {
+		return;
+	}
+	$m       = pratcom_geo_manifest();
+	$remote  = ! empty( $m['version'] ) ? (string) $m['version'] : '';
+	$last    = (int) get_option( 'pratcom_geo_last_check', 0 );
+	$notices = array(
+		'auto'    => 'Réglage des mises à jour automatiques enregistré.',
+		'checked' => 'Vérification des mises à jour effectuée.',
+		'flushed' => 'Cache de llms.txt vidé : le fichier sera régénéré à la prochaine visite.',
+	);
+	$msg = isset( $_GET['pratcom_geo_msg'] ) ? sanitize_key( wp_unslash( $_GET['pratcom_geo_msg'] ) ) : ''; // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+	$urls = array();
+	foreach ( pratcom_geo_langs() as $code ) {
+		if ( pratcom_geo_default_lang() === $code ) {
+			$urls[] = home_url( '/llms.txt' );
+			continue;
+		}
+		// URL de langue telle que WPML la construit (le repertoire peut differer du code, ex. en-us -> /en/).
+		$u      = apply_filters( 'wpml_permalink', home_url( '/llms.txt' ), $code, true );
+		$urls[] = ( $u && home_url( '/llms.txt' ) !== $u ) ? $u : home_url( '/' . $code . '/llms.txt' );
+	}
+	?>
+	<div class="wrap">
+		<h1>Pratcom GEO</h1>
+		<?php if ( isset( $notices[ $msg ] ) ) : ?>
+			<div class="notice notice-success is-dismissible"><p><?php echo esc_html( $notices[ $msg ] ); ?></p></div>
+		<?php endif; ?>
+		<p>Fichiers générés :
+			<?php foreach ( $urls as $u ) : ?>
+				<a href="<?php echo esc_url( $u ); ?>" target="_blank" rel="noopener"><code><?php echo esc_html( wp_parse_url( $u, PHP_URL_PATH ) ); ?></code></a>
+			<?php endforeach; ?>
+		</p>
+
+		<h2>Contenu de llms.txt</h2>
+		<form method="post" action="options.php">
+			<?php settings_fields( 'pratcom_geo' ); ?>
+			<table class="form-table" role="presentation">
+				<tr>
+					<th scope="row">Pages dont le parent n'est pas publié</th>
+					<td>
+						<label>
+							<input type="checkbox" name="pratcom_geo_settings[orphan_sections]" value="1" <?php checked( (bool) pratcom_geo_setting( 'orphan_sections' ) ); ?> />
+							Lister les pages publiées dont la page parente est un brouillon, privée ou en attente
+						</label>
+						<p class="description">Une section par page parente, titrée d'après cette page (traduction WPML si elle existe), sans lien vers la page parente elle-même. Exemple : des guides publiés sous une page Guides encore en brouillon. Désactivé par défaut : ces pages n'apparaissent alors nulle part dans llms.txt.</p>
+					</td>
+				</tr>
+			</table>
+			<?php submit_button( 'Enregistrer' ); ?>
+		</form>
+
+		<h2>Mises à jour</h2>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+			<?php wp_nonce_field( 'pratcom_geo_action' ); ?>
+			<input type="hidden" name="action" value="pratcom_geo_action" />
+			<input type="hidden" name="pratcom_geo_do" value="auto_update" />
+			<table class="form-table" role="presentation">
+				<tr>
+					<th scope="row">Version installée</th>
+					<td><code><?php echo esc_html( PRATCOM_GEO_VERSION ); ?></code></td>
+				</tr>
+				<tr>
+					<th scope="row">Dernière version publiée</th>
+					<td>
+						<code><?php echo esc_html( $remote ? $remote : 'inconnue' ); ?></code>
+						<?php if ( $last ) : ?>
+							<span class="description">(vérifié le <?php echo esc_html( wp_date( 'Y-m-d H:i', $last ) ); ?>)</span>
+						<?php endif; ?>
+						<p class="description">Source : releases publiques de <a href="https://github.com/<?php echo esc_attr( PRATCOM_GEO_REPO ); ?>/releases" target="_blank" rel="noopener">github.com/<?php echo esc_html( PRATCOM_GEO_REPO ); ?></a>. Aucun téléversement manuel requis.</p>
+					</td>
+				</tr>
+				<tr>
+					<th scope="row">Mises à jour automatiques</th>
+					<td>
+						<label>
+							<input type="checkbox" name="pratcom_geo_auto_update" value="1" <?php checked( pratcom_geo_auto_update_enabled() ); ?> />
+							Installer automatiquement les nouvelles versions publiées
+						</label>
+						<p class="description">Même réglage que le lien « Activer les mises à jour auto » de la liste des extensions. Sinon, la mise à jour s'affiche dans Extensions et se fait en un clic.</p>
+					</td>
+				</tr>
+			</table>
+			<?php submit_button( 'Enregistrer', 'secondary', 'submit', false ); ?>
+		</form>
+		<div>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline">
+				<?php wp_nonce_field( 'pratcom_geo_action' ); ?>
+				<input type="hidden" name="action" value="pratcom_geo_action" />
+				<input type="hidden" name="pratcom_geo_do" value="check" />
+				<?php submit_button( 'Vérifier les mises à jour maintenant', 'secondary', 'submit', false ); ?>
+			</form>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline;margin-left:8px">
+				<?php wp_nonce_field( 'pratcom_geo_action' ); ?>
+				<input type="hidden" name="action" value="pratcom_geo_action" />
+				<input type="hidden" name="pratcom_geo_do" value="flush" />
+				<?php submit_button( 'Régénérer llms.txt', 'secondary', 'submit', false ); ?>
+			</form>
+		</div>
+	</div>
+	<?php
+}

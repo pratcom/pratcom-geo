@@ -1,0 +1,11 @@
+{
+  "name": "Pratcom GEO",
+  "slug": "pratcom-geo",
+  "version": "1.1.0",
+  "download_url": "https://github.com/pratcom/pratcom-geo/releases/download/v1.1.0/pratcom-geo.zip",
+  "requires": "6.4",
+  "tested": "7.1",
+  "requires_php": "7.4",
+  "released": "2026-09-25",
+  "changelog": "<h4>1.1.0</h4><ul><li>Page de réglages Réglages &gt; Pratcom GEO.</li><li>Option (désactivée par défaut) : sections pour les pages publiées dont le parent n'est pas publié.</li><li>Filtre pratcom_geo_sections.</li><li>Mises à jour depuis les releases GitHub publiques, mises à jour automatiques.</li></ul>"
+}
