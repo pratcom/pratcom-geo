@@ -31,5 +31,8 @@ Un push sur `main` **ne part pas** chez les clients : seule une release inscrite
 ## Personnalisation (filtres PHP)
 `pratcom_geo_intro`, `pratcom_geo_sections`, `pratcom_geo_exclude_ids`, `pratcom_geo_recent_count`, `pratcom_geo_legal_slugs`, `pratcom_geo_cache_ttl`, `pratcom_geo_manifest_url`, `pratcom_geo_default_auto_update`.
 
+## Dépôt public
+Aucun nom de client, aucun chemin de poste ni chemin Dropbox dans un fichier, un message de commit ou une pull request. La CI (`.github/workflows/hygiene.yml`) contrôle les fichiers suivis, le titre et le corps des pull requests ; elle ne relit pas les messages de commit. Avant de pousser : `node .github/hygiene/banc.mjs` puis `node .github/hygiene/verifier.mjs chemins`. La liste des clients n'est pas ici : mode d'emploi en tête de `.github/hygiene/empreintes.mjs`.
+
 ## Licence
 GPL-2.0-or-later. © Pratcom Media.
